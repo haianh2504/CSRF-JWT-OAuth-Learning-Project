@@ -24,11 +24,13 @@ public class SecurityConfiguration {
     private final ApiAuthenticationEntryPoint authenticationEntryPoint;
     private final ApiAccessDeniedHandler accessDeniedHandler;
     private final SessionDenylistFilter sessionDenylistFilter;
-    private final CsrfTokenRepository csrfTokenRepository;
 
     /** Cấu hình stateless bearer authentication và rule cho auth endpoints. */
     @Bean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http, JwtDecoder jwtDecoder)
+    public SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            JwtDecoder jwtDecoder,
+            CsrfTokenRepository csrfTokenRepository)
             throws Exception {
         http
                 .csrf(csrf -> csrf

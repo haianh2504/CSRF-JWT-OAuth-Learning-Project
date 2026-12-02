@@ -38,7 +38,11 @@ public class SessionDenylistFilter extends OncePerRequestFilter {
         }
 
         try {
-            UUID sessionId = UUID.fromString(jwtAuthentication.getToken().getClaimAsString("sid"));
+            String sessionClaim = jwtAuthentication.getToken().getClaimAsString("sid");
+            if (sessionClaim == null || sessionClaim.isBlank()) {
+                throw new IllegalArgumentException("sid claim is missing");
+            }
+            UUID sessionId = UUID.fromString(sessionClaim);
             if (sessionDenylistService.isRevoked(sessionId)) {
                 writeResponse(response, HttpServletResponse.SC_UNAUTHORIZED,
                         ApiResponse.of("UNAUTHENTICATED", "Authentication is required.", null));

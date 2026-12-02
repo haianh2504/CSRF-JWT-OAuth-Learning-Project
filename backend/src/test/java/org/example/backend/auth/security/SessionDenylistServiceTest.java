@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -242,6 +243,36 @@ class SessionDenylistServiceTest {
                 eq("deny:session:" + sessionId), eq("revoked"), eq(Duration.ofMinutes(7)));
     }
 
+    @Test
+    void revokeSession_whenMetadataExpiryIsInThePast_clampsTtlToOneSecond() {
+        SessionDenylistService service = service();
+        UUID sessionId = UUID.randomUUID();
+        TransactionAttempt transactionAttempt = transactionAttempt(
+                Map.of("latestAccessExpiresAt", NOW.minusSeconds(1).toEpochMilli() + ""),
+                List.of(1L, 1L));
+        stubTransactionExecution(transactionAttempt);
+
+        service.revokeSession(sessionId, NOW.plus(Duration.ofMinutes(5)));
+
+        verify(transactionAttempt.valueOperations).set(
+                eq("deny:session:" + sessionId), eq("revoked"), eq(Duration.ofSeconds(1)));
+    }
+
+    @Test
+    void revokeSession_whenMetadataExpiryIsMillisecondsAway_clampsTtlToOneSecond() {
+        SessionDenylistService service = service();
+        UUID sessionId = UUID.randomUUID();
+        TransactionAttempt transactionAttempt = transactionAttempt(
+                Map.of("latestAccessExpiresAt", NOW.plusMillis(5).toEpochMilli() + ""),
+                List.of(1L, 1L));
+        stubTransactionExecution(transactionAttempt);
+
+        service.revokeSession(sessionId, NOW.plus(Duration.ofMinutes(5)));
+
+        verify(transactionAttempt.valueOperations).set(
+                eq("deny:session:" + sessionId), eq("revoked"), eq(Duration.ofSeconds(1)));
+    }
+
     /** Kiểm tra expiry không parse được cũng fallback thay vì làm hỏng revoke. */
     @Test
     void revokeSession_whenMetadataExpiryIsMalformed_usesFallbackTtl() {
@@ -263,6 +294,19 @@ class SessionDenylistServiceTest {
         // Xác nhận TTL ghi vào denylist đến từ fallback.
         verify(transactionAttempt.valueOperations).set(
                 eq("deny:session:" + sessionId), eq("revoked"), eq(Duration.ofMinutes(8)));
+    }
+
+    @Test
+    void revokeSession_whenFallbackExpiryIsInThePast_clampsTtlToOneSecond() {
+        SessionDenylistService service = service();
+        UUID sessionId = UUID.randomUUID();
+        TransactionAttempt transactionAttempt = transactionAttempt(Map.of(), List.of(1L, 1L));
+        stubTransactionExecution(transactionAttempt);
+
+        service.revokeSession(sessionId, NOW.minusMillis(5));
+
+        verify(transactionAttempt.valueOperations).set(
+                eq("deny:session:" + sessionId), eq("revoked"), eq(Duration.ofSeconds(1)));
     }
 
     /** Kiểm tra session không tồn tại vẫn denylist theo fallback và queue delete an toàn. */
