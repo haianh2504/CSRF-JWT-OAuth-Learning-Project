@@ -12,7 +12,10 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 import org.springframework.security.web.csrf.CsrfTokenRepository;
+
+import java.security.SecureRandom;
 
 /** Nối JWT resource server, CSRF cookie và endpoint authorization policy. */
 @Configuration(proxyBeanMethods = false)
@@ -25,6 +28,12 @@ public class SecurityConfiguration {
     private final ApiAccessDeniedHandler accessDeniedHandler;
     private final SessionDenylistFilter sessionDenylistFilter;
 
+    /** Cung cấp một SecureRandom dùng chung cho các token opaque trong process. */
+    @Bean
+    public SecureRandom secureRandom() {
+        return new SecureRandom();
+    }
+
     /** Cấu hình stateless bearer authentication và rule cho auth endpoints. */
     @Bean
     public SecurityFilterChain securityFilterChain(
@@ -35,10 +44,14 @@ public class SecurityConfiguration {
         http
                 .csrf(csrf -> csrf
                         .csrfTokenRepository(csrfTokenRepository)
-                        .ignoringRequestMatchers(request -> isCsrfExemptAuthRequest(request.getMethod(), request.getServletPath())))
+                        .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler())
+                        .ignoringRequestMatchers(this::isCsrfExemptAuthRequest))
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(HttpMethod.POST, "/api/v1/auth/signup", "/api/v1/auth/signin").permitAll()
+                        .requestMatchers(HttpMethod.POST,
+                                "/api/v1/auth/signup",
+                                "/api/v1/auth/signin",
+                                "/api/v1/auth/refresh").permitAll()
                         .requestMatchers(HttpMethod.DELETE, "/api/v1/auth/sessions").authenticated()
                         .anyRequest().authenticated())
                 .exceptionHandling(exception -> exception
@@ -51,10 +64,15 @@ public class SecurityConfiguration {
     }
 
     /** Chỉ bỏ CSRF cho đúng hai endpoint credential POST, không mở nhầm method khác. */
-    private boolean isCsrfExemptAuthRequest(String method, String servletPath) {
-        return HttpMethod.POST.matches(method)
-                && ("/api/v1/auth/signup".equals(servletPath)
-                || "/api/v1/auth/signin".equals(servletPath));
+    private boolean isCsrfExemptAuthRequest(jakarta.servlet.http.HttpServletRequest request) {
+        String requestPath = request.getRequestURI();
+        String contextPath = request.getContextPath();
+        if (contextPath != null && !contextPath.isBlank() && requestPath.startsWith(contextPath)) {
+            requestPath = requestPath.substring(contextPath.length());
+        }
+        return HttpMethod.POST.matches(request.getMethod())
+                && ("/api/v1/auth/signup".equals(requestPath)
+                || "/api/v1/auth/signin".equals(requestPath));
     }
 
     /** Dùng cookie readable bởi frontend và header mặc định X-CSRF-TOKEN. */

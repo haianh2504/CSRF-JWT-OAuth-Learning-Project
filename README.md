@@ -15,7 +15,7 @@
   <a href="https://spring.io/projects/spring-boot"><img alt="Spring Boot — planned backend" src="https://img.shields.io/badge/Spring_Boot-planned_backend-6DB33F?style=for-the-badge&logo=springboot&logoColor=white"></a>
   <a href="https://spring.io/projects/spring-security"><img alt="Spring Security — planned backend" src="https://img.shields.io/badge/Spring_Security-planned_backend-6DB33F?style=for-the-badge&logo=springsecurity&logoColor=white"></a>
   <img alt="Spring OAuth2 Client — planned backend" src="https://img.shields.io/badge/Spring_OAuth2_Client-planned_backend-6DB33F?style=for-the-badge&logo=springsecurity&logoColor=white">
-  <img alt="Maven — planned backend build" src="https://img.shields.io/badge/Maven-planned_backend_build-C71A36?style=for-the-badge&logo=apachemaven&logoColor=white">
+  <img alt="Gradle — backend build" src="https://img.shields.io/badge/Gradle-backend_build-02303A?style=for-the-badge&logo=gradle&logoColor=white">
   <a href="https://redis.io/"><img alt="Redis" src="https://img.shields.io/badge/Redis-planned_session_store-DC382D?style=for-the-badge&logo=redis&logoColor=white"></a>
 </p>
 
@@ -25,13 +25,13 @@
   <img alt="JWT HS256" src="https://img.shields.io/badge/JWT-HS256-000000?style=for-the-badge&logo=jsonwebtokens&logoColor=white">
 </p>
 
-<p align="center"><sub>Frontend: present in this repository · Java/Spring/Redis backend: documented target, implementation not yet included</sub></p>
+<p align="center"><sub>Frontend and Java/Spring backend scaffold are present; backend features are in progress</sub></p>
 
 ## Project overview
 
-This repository contains a Next.js mock-shop frontend and the specifications for its planned Spring Boot authentication backend. The designed user flows cover email/password sign-in, Google/Facebook OAuth, JWT access tokens, opaque refresh-token rotation, and mock product actions.
+This repository contains a Next.js mock-shop frontend, project specifications, and a Spring Boot backend scaffold. The project is local-only: the frontend is planned for `http://localhost:3000`, the backend for `http://localhost:8080`, and production deployment is out of scope. The designed user flows cover email/password sign-in, Google/Facebook OAuth, JWT access tokens, opaque refresh-token rotation, and mock product actions.
 
-The planned initial backend has no relational database: demo accounts are held in process memory, and one local Redis instance stores refresh-token hashes, session state, account-lock state, CSRF hashes, OAuth state/handoff hashes, and session deny-list entries keyed by `sid`. Redis is not shared across multiple backend instances. The frontend persists accepted product additions and hidden product IDs in `localStorage`.
+The backend stores account records in a local PostgreSQL database through Spring Data JPA. PostgreSQL keeps normalized email, account ID, BCrypt password hash, and OAuth provider identity mappings; accounts remain available across backend restarts while the local database data is retained. One local Redis instance stores SHA-256 refresh-token hashes, session state, OAuth state/handoff hashes, endpoint rate-limit counters, and session deny-list entries keyed by `sid`. Redis is not shared across multiple backend instances. The frontend persists accepted product additions and hidden product IDs in `localStorage`; product data is not stored in PostgreSQL.
 
 ## Scope
 
@@ -48,16 +48,16 @@ See [PRD.md](PRD.md), [use_case.md](use_case.md), [api_contract.md](api_contract
 
 - The backend issues 10-minute access tokens as signed compact JWS JWTs: `header.payload.signature`. Base64URL encodes each part; the payload is readable, not encrypted. Only access tokens are JWTs in this design; refresh tokens are opaque random strings, not JWTs.
 - JWTs use symmetric HS256 signing (HMAC-SHA-256). The signing input is the two Base64URL-encoded header and payload segments joined by `.`, and the signature is `Base64URL(HMAC-SHA256(secretKey, headerSegment + '.' + payloadSegment))`. The verifier accepts only `alg: HS256` and compares the HMAC signature before trusting claims.
-- Provision the 32-byte (256-bit) secret key once using a cryptographically secure random generator such as Java `SecureRandom`. Keep it in local environment configuration or a deployed secret manager/KMS. Reuse the configured key for signing and verification across logins and restarts; there is no signing-key rotation in this project. Refresh-token rotation is the only rotation mechanism. Never generate the signing key per login/startup, hardcode it in source, send it to the frontend, put it in a JWT, or store it in Redis.
+- Provision the 32-byte (256-bit) secret key once using a cryptographically secure random generator such as Java `SecureRandom`. Keep it in local environment configuration that is excluded from Git. Reuse the configured key for signing and verification across logins and restarts; there is no signing-key rotation in this project. Refresh-token rotation is the only rotation mechanism. Never generate the signing key per login/startup, hardcode it in source, send it to the frontend, put it in a JWT, or store it in Redis.
 - Local JWT values are `iss: http://localhost:8080` (Spring backend) and `aud: http://localhost:3000` (frontend app audience selected for this learning project). The backend validates both. Conventionally, an access-token audience names the API/resource server that validates the bearer token; the frontend audience here is an intentional learning choice.
 - Access JWT claims: `iss`, `sub`, `aud`, `exp`, `iat`, `jti` (fresh UUID v4 per access token), `sid` (UUID v4 created once per successful login and shared across that session's access/refresh lifecycle), and `token-type: access`. Refresh preserves `sid` while rotating the opaque refresh token and issuing a fresh access JWT/`jti`. The server never issues a `role` claim, and the validator rejects any signed access JWT that contains `role`.
 - The JSON response field `tokenType: "Bearer"` tells the client which Authorization scheme to use (`Authorization: Bearer <accessToken>`). The JWT payload claim `token-type: "access"` identifies the token's purpose. They are separate fields and must not be confused or substituted.
 - The frontend keeps the access JWT in JavaScript memory only (10-minute lifetime) and sends it as `Authorization: Bearer <access-token>` to protected business API endpoints.
-- The backend issues a high-entropy opaque refresh token encoded with unpadded Base64URL. Each refresh token has a 7-day idle lifetime; the session family has a 15-day absolute lifetime from login that refresh cannot extend. The cookie is `HttpOnly; SameSite=Lax`; `Secure` is disabled only for local HTTP development and always enabled in HTTPS deployments.
+- The backend issues a high-entropy opaque refresh token encoded with unpadded Base64URL. Each refresh token has a 7-day idle lifetime; the session family has a 15-day absolute lifetime from login that refresh cannot extend. For this local HTTP project, the cookie is `HttpOnly; SameSite=Lax; Secure=false`.
 - On refresh, the backend validates the current refresh token, atomically consumes it, and rotates it to a new refresh token whose expiry is capped at the session's 15-day absolute expiry. Reuse while a consumed token is within its original 7-day lifetime revokes the family/session. Keep its hash until that original expiry (at most 7 days), bounded by family expiry; afterward it cannot refresh and returns 401.
 - Local Redis maps each SHA-256 refresh-token hash to its `sid` and stores session-family metadata (including latest access-token `exp`) plus a denylist keyed by `sid`. A deny-listed `sid` rejects every access JWT and refresh attempt for that session. Its TTL reaches the latest access-token `exp` in the session. Never store or log raw refresh tokens, full JWTs, or signing keys in Redis.
-- Logout sends the current access JWT in `Authorization: Bearer`, the refresh cookie, and CSRF proof. The backend revokes the entire refresh-token family, deny-lists its `sid` until every access JWT in that session expires, and clears refresh/CSRF cookies. An admin account lock revokes all active sessions for that account the same way. Protected API requests check `sid` after validating signature, claims, and expiry; Redis check failures fail closed.
-- `POST /api/v1/auth/refresh` and `DELETE /api/v1/auth/sessions` require a per-session CSRF value generated with `SecureRandom`. The backend stores its SHA-256 hash in local Redis by `sid`; the frontend copies the JavaScript-readable `XSRF-TOKEN` cookie to `X-CSRF-TOKEN`; the backend verifies both match and match the stored session hash. The CSRF value is not signed. Other business APIs use Bearer authentication and do not require CSRF.
+- Logout sends the current access JWT in `Authorization: Bearer`, the refresh cookie, and matching `XSRF-TOKEN` cookie/`X-CSRF-TOKEN` header values. The backend revokes the entire refresh-token family, deny-lists its `sid` until every access JWT in that session expires, and clears refresh/CSRF cookies. Protected API requests check `sid` after validating signature, claims, and expiry; Redis check failures fail closed.
+- `POST /api/v1/auth/refresh` and `DELETE /api/v1/auth/sessions` use double-submit CSRF: the frontend copies the `SecureRandom` value in the JavaScript-readable `XSRF-TOKEN` cookie into `X-CSRF-TOKEN`, and the backend compares them. No Origin/Referer proof, signature, or Redis CSRF hash is used. Other business APIs use Bearer authentication and do not require CSRF.
 
 ## OAuth token handoff
 
@@ -73,10 +73,10 @@ OAuth uses a popup. Backend generates separate 32-byte `SecureRandom` state and 
 
 ## Demo account storage
 
-- A singleton backend in-memory user store (for example, a Spring service backed by `ConcurrentHashMap`) keeps demo accounts available across requests while one Spring Boot process is running.
-- Store normalized email, account ID, BCrypt password hash, and the provider subject mapping needed for OAuth sign-in. Never store raw passwords.
-- The store is process-local and volatile: restarting the single backend clears all demo accounts. This learning setup runs one backend instance and does not share Redis across instances.
-- `localStorage` is only for mock product UI state; it does not store accounts or authenticate users. Add PostgreSQL later only if persistence across backend restarts becomes a project requirement.
+- PostgreSQL is the durable local store for accounts. A JPA entity/repository stores account ID, normalized email, BCrypt password hash where applicable, and OAuth provider identity mappings. Never store raw passwords.
+- Enforce uniqueness for normalized email and for each `(provider, providerSubject)` identity; concurrent duplicate registrations must result in one account and a conflict response for the rest.
+- Account rows survive backend restarts while the local PostgreSQL database is retained. This learning setup runs one backend instance and one local Redis instance; Redis is not shared across backend instances.
+- `localStorage` is only for mock product UI state; it does not store accounts or authenticate users. Product changes remain frontend-local.
 
 ## Endpoint overview
 
@@ -94,30 +94,33 @@ OAuth uses a popup. Backend generates separate 32-byte `SecureRandom` state and 
 | `GET` | `/api/v1/products` | Return fixed mock catalog. |
 | `POST` | `/api/v1/products` | Validate/acknowledge product add; frontend persists locally. |
 | `DELETE` | `/api/v1/products/{productId}` | Validate/acknowledge product hide; frontend persists locally. |
-| `DELETE` | `/api/v1/auth/sessions` | Require access JWT and CSRF; revoke its session family, deny-list `sid`, and clear cookies. |
+| `DELETE` | `/api/v1/auth/sessions` | Require access JWT and double-submit CSRF; revoke its session family, deny-list `sid`, and clear cookies. |
 
 ## Technology stack and implementation status
 
 | Area | Technologies | Status in this repository |
 |---|---|---|
 | Frontend | TypeScript 5.9, Next.js 16, React 19 | Present under [`frontend/`](frontend/). |
-| Backend target | Java 21, Spring Boot, Spring Security, Spring Security OAuth2 Client, Maven | Defined by the project documents; backend source/scaffold is not included yet. |
-| Session and revocation store | Redis | Planned for refresh-token rotation, OAuth state/handoff, CSRF hashes, and session deny-list state. |
-| Login providers | Google OAuth 2.0, Facebook OAuth 2.0 | Designed as backend-mediated OAuth login with a popup handoff. |
-| App authentication | JWT/JWS with HS256; opaque rotating refresh tokens | Design documented in this repository. |
+| Backend authentication slice | Java 21, Spring Boot, Spring Security, Spring Data JPA, Gradle | **Partially implemented** under [`backend/`](backend/): signup/signin, JWT, CSRF, session binding, logout atomicity, and initial refresh rotation are implemented. |
+| Session and revocation store | Redis | **Partially implemented**: session metadata, denylist, atomic logout, and refresh rotation are implemented; replay revoke and rate limiting remain deferred. |
+| Login providers | Google OAuth 2.0, Facebook OAuth 2.0 | **Not implemented**: backend-mediated OAuth popup flow remains a later milestone. |
+| Mock shop endpoints | Homepage and product actions | **Not implemented**: contract and frontend workflow are documented, but backend controllers are not present. |
+| App authentication | JWT/JWS with HS256; opaque rotating refresh tokens | **Partially implemented**: unit, MockMvc, and Redis/Testcontainers evidence exists; live browser and timeout-after-EXEC evidence remain open. |
 
-The initial backend design uses an in-memory demo-account store and one local Redis instance; there is no relational database in scope.
+The backend design uses local PostgreSQL for account records and one local Redis instance for authentication/session state. Product data remains mock data and is not stored in a relational database.
 
 ## Run locally
 
-The checked-in runnable app is the frontend. Follow [`frontend/README.md`](frontend/README.md) to install and start it. The Spring Boot backend is specified but has no source or Maven wrapper in this repository yet, so API-backed sign-in and OAuth flows require that backend to be implemented and running at the documented local origin.
+The checked-in frontend and a Spring Boot backend are present. The backend uses a Gradle Wrapper and requires local PostgreSQL, Redis, and JWT configuration for the implemented authentication slice. OAuth and the remaining business endpoints still require their later implementation milestones. The frontend `.env.example` only defines `BACKEND_URL`; backend Redis, JWT-key, and OAuth environment variables are documented in the backend configuration. CSRF values are generated at runtime and need no separate environment secret.
 
 When implementing OAuth, configure Google/Facebook client credentials through environment or ignored local configuration; never commit secrets.
 
 ## Security notes
 
-- Use Spring Security `BCryptPasswordEncoder`; never log passwords or tokens.
-- Keep OAuth client secrets and JWT signing keys out of Git and Redis. Use a secret manager/KMS for deployed environments.
-- Local development uses frontend `http://localhost:3000` and backend `http://localhost:8080` through the existing Next.js rewrite proxy; browser calls stay same-origin, so CORS is not needed. The proxy must forward cookies upstream and preserve `Set-Cookie`. Use host-only cookies (no `Domain`), refresh cookie path `/api/v1/auth`, readable `XSRF-TOKEN` path `/`, OAuth browser-binding path `/login/oauth2/code`, and `SameSite=Lax`. Disable `Secure` only for local HTTP; production uses HTTPS and `Secure` cookies. If using direct browser-to-backend calls, enable credentials and allow the exact frontend origin, never `*`. Verify the Vercel proxy preserves cookies and OAuth callback allowlists before deployment.
-- Run one backend instance with one local Redis instance; Redis is not shared across backend instances. Use TTL and atomic operations for OAuth state/handoff, refresh-token rotation and session revocation. Store SHA-256 refresh-token hashes mapped to `sid`, session metadata (absolute session expiry 15 days after login), CSRF-token hashes, OAuth state/handoff hashes, account/session indexes, account-lock state, and session denylist entries keyed by `sid` through the latest access-token `exp`; never store full JWTs, signing keys, raw refresh tokens, or raw OAuth state/handoff codes in Redis. Each refresh token lives up to 7 days, capped by the session expiry; retain consumed-token hashes only until their original expiry (maximum 7 days), bounded by the session expiry. Fail closed if Redis state cannot be checked.
+- Passwords must be non-empty, 8–64 Unicode code points, and include at least one uppercase letter, one decimal digit, one lowercase letter, and one Unicode punctuation or symbol character. Printable ASCII and Unicode characters, including spaces, are allowed; control/non-printing characters are rejected. Whitespace does not count as special. Passwords are never trimmed or normalized, and spaces are significant. Reject inputs over 72 UTF-8 bytes before hashing with Spring Security `BCryptPasswordEncoder`; never log passwords or tokens. Confirmation must match in the frontend and is not sent to the API.
+- The backend revalidates email syntax on every sign-up and sign-in request, even after frontend validation. Trim surrounding whitespace, lowercase the ASCII local-part with locale-independent rules, and lowercase the IDNA A-label domain; reject internal whitespace. Use this canonical email for uniqueness, account lookup, and email-based rate limiting. Frontend validation is only a usability aid; supported international address syntax is specified in the API contract.
+- Production deployment and production infrastructure are explicitly out of scope for this local-only project.
+- Keep OAuth client secrets and JWT signing keys out of Git and Redis. Store local values in ignored environment configuration. The local frontend at `http://localhost:3000` uses configured Next.js rewrites to forward `/api/*` and OAuth routes to the backend at `http://localhost:8080`; this keeps browser requests same-origin. The rewrites must forward request cookies and preserve `Set-Cookie`. Use host-only cookies (no `Domain`), refresh cookie path `/api/v1/auth`, readable `XSRF-TOKEN` path `/`, OAuth browser-binding path `/login/oauth2/code`, `SameSite=Lax`, and `Secure=false` for local HTTP. Browser API traffic uses the configured rewrites.
+- Run one backend instance with one local Redis instance; Redis is not shared across backend instances. Use TTL and atomic operations for OAuth state/handoff, refresh-token rotation, session revocation, and endpoint rate-limit counters. Store SHA-256 refresh-token hashes mapped to `sid`, session metadata (absolute session expiry 15 days after login), OAuth state/handoff hashes, session denylist entries keyed by `sid` through the latest access-token `exp`, and sliding-window rate-limit counters; never store full JWTs, signing keys, raw refresh tokens, raw OAuth state/handoff codes, or CSRF values in Redis. Each refresh token lives up to 7 days, capped by the session expiry; retain consumed-token hashes only until their original expiry (maximum 7 days), bounded by the session expiry. Fail closed if Redis state cannot be checked.
+- Starting rate limits use independent local Redis sliding windows: signup 5/IP/10m; sign-in 30/IP/15m plus 5 failed per normalized email/15m; OAuth start 10/IP/10m; handoff exchange 20/IP/10m; refresh 30/session/10m and 60/IP/10m; protected reads 120/session/min; product writes 30/session/min; logout 10/session/10m. Exceeding a limit returns 429 with `Retry-After`; Redis outage returns 503 when a limit check is required. These are starting values for this single-instance learning project.
 - Do not treat localStorage product state as trusted or server-authoritative.

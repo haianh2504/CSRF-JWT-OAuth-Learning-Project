@@ -56,7 +56,7 @@ See [PRD.md](PRD.md), [use_case.md](use_case.md), [api_contract.md](api_contract
 - The backend issues a high-entropy opaque refresh token encoded with unpadded Base64URL. Each refresh token has a 7-day idle lifetime; the session family has a 15-day absolute lifetime from login that refresh cannot extend. For this local HTTP project, the cookie is `HttpOnly; SameSite=Lax; Secure=false`.
 - On refresh, the backend validates the current refresh token, atomically consumes it, and rotates it to a new refresh token whose expiry is capped at the session's 15-day absolute expiry. Reuse while a consumed token is within its original 7-day lifetime revokes the family/session. Keep its hash until that original expiry (at most 7 days), bounded by family expiry; afterward it cannot refresh and returns 401.
 - Local Redis maps each SHA-256 refresh-token hash to its `sid` and stores session-family metadata (including latest access-token `exp`) plus a denylist keyed by `sid`. A deny-listed `sid` rejects every access JWT and refresh attempt for that session. Its TTL reaches the latest access-token `exp` in the session. Never store or log raw refresh tokens, full JWTs, or signing keys in Redis.
-- Logout sends the current access JWT in `Authorization: Bearer`, the refresh cookie, and matching `XSRF-TOKEN` cookie/`X-CSRF-TOKEN` header values. The backend revokes the entire refresh-token family, deny-lists its `sid` until every access JWT in that session expires, and clears refresh/CSRF cookies. Protected API requests check `sid` after validating signature, claims, and expiry; Redis check failures fail closed.
+- Logout sends the current access JWT in `Authorization: Bearer`, the current refresh cookie, and matching `XSRF-TOKEN` cookie/`X-CSRF-TOKEN` header values. The backend first requires JWT `sid/sub` to match the refresh session's `sid/accountId`, then revokes the entire refresh-token family, deny-lists its `sid` until every access JWT in that session expires, and clears refresh/CSRF cookies. Protected API requests check `sid` after validating signature, claims, and expiry; Redis check failures fail closed.
 - `POST /api/v1/auth/refresh` and `DELETE /api/v1/auth/sessions` use double-submit CSRF: the frontend copies the `SecureRandom` value in the JavaScript-readable `XSRF-TOKEN` cookie into `X-CSRF-TOKEN`, and the backend compares them. No Origin/Referer proof, signature, or Redis CSRF hash is used. Other business APIs use Bearer authentication and do not require CSRF.
 
 ## OAuth token handoff
@@ -101,10 +101,11 @@ OAuth uses a popup. Backend generates separate 32-byte `SecureRandom` state and 
 | Area | Technologies | Status in this repository |
 |---|---|---|
 | Frontend | TypeScript 5.9, Next.js 16, React 19 | Present under [`frontend/`](frontend/). |
-| Backend authentication slice | Java 21, Spring Boot, Spring Security, Spring Data JPA, Gradle | Email/password signup, signin, HS256 access JWT, CSRF cookie, and Redis session metadata with a 15-day absolute lifetime are implemented; refresh rotation and OAuth remain in progress. |
-| Session and revocation store | Redis | Session metadata tracks absolute expiry and latest access expiry; atomic logout, refresh-token rotation, OAuth state/handoff, and endpoint rate limits remain planned. |
-| Login providers | Google OAuth 2.0, Facebook OAuth 2.0 | Designed as backend-mediated OAuth login with a popup handoff. |
-| App authentication | JWT/JWS with HS256; opaque rotating refresh tokens | Design documented in this repository. |
+| Backend authentication slice | Java 21, Spring Boot, Spring Security, Spring Data JPA, Gradle | **Implemented**: email/password signup/signin, HS256 access JWT, CSRF cookie, session metadata, refresh endpoint, and initial refresh rotation. |
+| Session and revocation store | Redis | **Partially implemented**: atomic logout with JWT/refresh session binding and refresh rotation are implemented; replay-family revoke, OAuth state/handoff, and rate limits remain deferred. |
+| Login providers | Google OAuth 2.0, Facebook OAuth 2.0 | **Not implemented**: backend-mediated OAuth popup flow is documented for a later milestone. |
+| Mock shop endpoints | Homepage and product actions | **Not implemented**: contract and frontend workflow are documented, but backend controllers are not present. |
+| App authentication | JWT/JWS with HS256; opaque rotating refresh tokens | **Partially implemented**: current evidence covers unit, MockMvc, and Redis/Testcontainers tests; live browser and timeout-after-EXEC evidence remain open. |
 
 The backend design uses local PostgreSQL for account records and one local Redis instance for authentication/session state. Product data remains mock data and is not stored in a relational database.
 
@@ -121,7 +122,7 @@ export APP_AUTH_COOKIES_SECURE="false"
 export APP_AUTH_COOKIES_SAME_SITE="Lax"
 ```
 
-`APP_JWT_ACCESS_TOKEN_TTL` is optional and must not exceed `PT10M`. `APP_AUTH_SESSION_ABSOLUTE_TTL` defaults to `PT360H` (15 days), and `APP_AUTH_SESSION_REFRESH_TOKEN_TTL` defaults to `PT168H` (7 days) for the upcoming refresh-token slice. CSRF values are generated at runtime and need no separate environment secret. Refresh-token rotation, OAuth, and the remaining business endpoints are separate implementation slices.
+`APP_JWT_ACCESS_TOKEN_TTL` is optional and must not exceed `PT10M`. `APP_AUTH_SESSION_ABSOLUTE_TTL` defaults to `PT360H` (15 days), and `APP_AUTH_SESSION_REFRESH_TOKEN_TTL` defaults to `PT168H` (7 days). CSRF values are generated at runtime and need no separate environment secret. Replay-family revocation, OAuth, rate limiting, and the remaining business endpoints are separate implementation slices.
 Cookie names, paths, HttpOnly flags, Secure, SameSite, and optional Domain are configurable through the `APP_AUTH_COOKIES_*` variables. The clear-cookie response uses the same configured path/domain attributes as the original cookie.
 
 When implementing OAuth, configure Google/Facebook client credentials through environment or ignored local configuration; never commit secrets.

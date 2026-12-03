@@ -2,9 +2,13 @@ package org.example.backend.auth.service;
 
 import org.example.backend.auth.dto.SignInRequest;
 import org.example.backend.auth.dto.SignInResponse;
+import org.example.backend.auth.dto.SignInResult;
+import org.example.backend.auth.dto.RefreshResult;
 import org.example.backend.auth.exception.InvalidCredentialsException;
+import org.example.backend.auth.exception.InvalidRefreshTokenException;
 import org.example.backend.auth.exception.SessionStateUnavailableException;
 import org.example.backend.auth.security.JwtTokenService;
+import org.example.backend.auth.security.RefreshTokenService;
 import org.example.backend.auth.security.SessionMetadata;
 import org.example.backend.auth.security.SessionDenylistService;
 import org.example.backend.auth.security.SessionProperties;
@@ -28,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -45,6 +50,9 @@ class UserAuthServiceImplTest {
 
     @Mock
     private SessionDenylistService sessionDenylistService;
+
+    @Mock
+    private RefreshTokenService refreshTokenService;
 
     @Mock
     private SessionProperties sessionProperties;
@@ -70,15 +78,17 @@ class UserAuthServiceImplTest {
         when(clock.instant()).thenReturn(signInAt);
         when(sessionProperties.getAbsoluteTtl()).thenReturn(Duration.ofDays(15));
         when(jwtTokenService.issueAccessToken(eq(user), any(UUID.class), any(Instant.class))).thenReturn(token);
+        when(refreshTokenService.initializeSession(any(SessionMetadata.class))).thenReturn(
+                new RefreshTokenService.InitialRefreshTokenIssue("refresh-token", Duration.ofDays(7)));
 
-        SignInResponse response = userAuthService.signIn(
+        SignInResult result = userAuthService.signIn(
                 new SignInRequest(" Learner@Example.com ", "correct-password"));
 
-        assertEquals("access-token", response.accessToken());
-        assertEquals(userId, response.user().id());
+        assertEquals("access-token", result.response().accessToken());
+        assertEquals(userId, result.response().user().id());
         org.mockito.ArgumentCaptor<SessionMetadata> metadataCaptor =
                 org.mockito.ArgumentCaptor.forClass(SessionMetadata.class);
-        verify(sessionDenylistService).registerSession(metadataCaptor.capture());
+        verify(refreshTokenService).initializeSession(metadataCaptor.capture());
         assertEquals(sessionId, metadataCaptor.getValue().sessionId());
         assertEquals(userId, metadataCaptor.getValue().accountId());
         assertEquals(signInAt.plus(Duration.ofDays(15)), metadataCaptor.getValue().sessionExpiresAt());
@@ -92,8 +102,8 @@ class UserAuthServiceImplTest {
 
         assertThrows(InvalidCredentialsException.class, () -> userAuthService.signIn(
                 new SignInRequest("missing@example.com", "password")));
-        verify(jwtTokenService, never()).issueAccessToken(any(), any(), any());
-        verify(sessionDenylistService, never()).registerSession(any(SessionMetadata.class));
+        verify(jwtTokenService, never()).issueAccessToken(any(UserEntity.class), any(), any());
+        verify(refreshTokenService, never()).initializeSession(any(SessionMetadata.class));
     }
 
     /** Không che giấu lỗi Redis vì signin chưa thể tạo session hợp lệ nếu state store down. */
@@ -109,10 +119,91 @@ class UserAuthServiceImplTest {
         when(jwtTokenService.issueAccessToken(eq(user), any(UUID.class), any(Instant.class))).thenReturn(
                 new JwtTokenService.TokenIssueResult("access-token", expiresAt, sessionId));
         org.mockito.Mockito.doThrow(new SessionStateUnavailableException(new IllegalStateException()))
-                .when(sessionDenylistService).registerSession(any(SessionMetadata.class));
+                .when(refreshTokenService).initializeSession(any(SessionMetadata.class));
 
         assertThrows(SessionStateUnavailableException.class, () -> userAuthService.signIn(
                 new SignInRequest("learner@example.com", "correct-password")));
+    }
+
+    @Test
+    void refresh_validToken_returnsNewAccessResponseAndPreservesSessionIdentity() {
+        UUID userId = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        UserEntity user = user(userId);
+        JwtTokenService.TokenIssueResult accessToken = new JwtTokenService.TokenIssueResult(
+                "new-access-token", Instant.parse("2026-12-01T00:10:00Z"), sessionId);
+        when(refreshTokenService.rotate("old-refresh-token")).thenReturn(
+                new RefreshTokenService.RotationResult(
+                        "new-refresh-token", Duration.ofDays(7), accessToken, userId, sessionId));
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+
+        RefreshResult result = userAuthService.refresh("old-refresh-token");
+
+        assertEquals("new-access-token", result.response().accessToken());
+        assertEquals(userId, result.response().user().id());
+        assertEquals("learner@example.com", result.response().user().email());
+        assertEquals("new-refresh-token", result.refreshToken());
+        verify(refreshTokenService).rotate("old-refresh-token");
+    }
+
+    @Test
+    void refresh_whenAccountNoLongerExists_returnsGenericInvalidRefreshError() {
+        UUID userId = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        when(refreshTokenService.rotate("refresh-token")).thenReturn(
+                new RefreshTokenService.RotationResult(
+                        "replacement", Duration.ofDays(7),
+                        new JwtTokenService.TokenIssueResult(
+                                "access", Instant.parse("2026-12-01T00:10:00Z"), sessionId),
+                        userId, sessionId));
+        when(userRepository.findById(userId)).thenReturn(Optional.empty());
+
+        assertThrows(InvalidRefreshTokenException.class,
+                () -> userAuthService.refresh("refresh-token"));
+    }
+
+    @Test
+    void refresh_whenRedisUnavailable_propagatesInfrastructureError() {
+        doThrow(new SessionStateUnavailableException(new IllegalStateException("Redis unavailable")))
+                .when(refreshTokenService).rotate("refresh-token");
+
+        assertThrows(SessionStateUnavailableException.class,
+                () -> userAuthService.refresh("refresh-token"));
+        verify(userRepository, never()).findById(any());
+    }
+
+    @Test
+    void signOut_matchingAccessAndRefreshIdentity_revokesSession() {
+        UUID accountId = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        Instant accessExpiresAt = Instant.parse("2026-12-01T00:10:00Z");
+        Jwt accessToken = org.mockito.Mockito.mock(Jwt.class);
+        when(accessToken.getClaimAsString("sid")).thenReturn(sessionId.toString());
+        when(accessToken.getSubject()).thenReturn(accountId.toString());
+        when(accessToken.getExpiresAt()).thenReturn(accessExpiresAt);
+
+        userAuthService.signOut(accessToken, "current-refresh-token");
+
+        verify(refreshTokenService).validateCurrentToken(
+                "current-refresh-token", sessionId, accountId);
+        verify(sessionDenylistService).revokeSession(sessionId, accessExpiresAt);
+    }
+
+    @Test
+    void signOut_whenRefreshDoesNotBelongToAccessSession_doesNotRevoke() {
+        UUID accountId = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        Jwt accessToken = org.mockito.Mockito.mock(Jwt.class);
+        when(accessToken.getClaimAsString("sid")).thenReturn(sessionId.toString());
+        when(accessToken.getSubject()).thenReturn(accountId.toString());
+        doThrow(new InvalidRefreshTokenException())
+                .when(refreshTokenService)
+                .validateCurrentToken("other-session-refresh-token", sessionId, accountId);
+
+        assertThrows(InvalidRefreshTokenException.class,
+                () -> userAuthService.signOut(accessToken, "other-session-refresh-token"));
+
+        verify(sessionDenylistService, never()).revokeSession(any(), any());
     }
 
     /** Tạo account tối thiểu dùng chung cho các kịch bản auth unit test. */

@@ -1,6 +1,7 @@
 package org.example.backend.common.exception;
 
 import org.example.backend.auth.exception.InvalidCredentialsException;
+import org.example.backend.auth.exception.InvalidRefreshTokenException;
 import org.example.backend.auth.exception.SessionStateUnavailableException;
 import org.example.backend.common.response.ApiResponse;
 import org.example.backend.users.exception.EmailAlreadyRegisteredException;
@@ -57,6 +58,15 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleInvalidCredentials(InvalidCredentialsException exception) {
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(
                 ApiResponse.of("INVALID_CREDENTIALS", "Invalid email or password.", null)
+        );
+    }
+
+    /** Trả 401 generic cho refresh token thiếu, hết hạn hoặc không còn hợp lệ. */
+    @ExceptionHandler(InvalidRefreshTokenException.class)
+    public ResponseEntity<ApiResponse<Void>> handleInvalidRefreshToken(
+            InvalidRefreshTokenException exception) {
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(
+                ApiResponse.of("UNAUTHENTICATED", "Authentication is required.", null)
         );
     }
 

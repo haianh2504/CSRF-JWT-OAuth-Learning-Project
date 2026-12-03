@@ -25,6 +25,11 @@ public class JwtTokenService {
 
     /** Phát hành access token không vượt quá absolute expiry của session. */
     public TokenIssueResult issueAccessToken(UserEntity user, UUID sessionId, Instant sessionExpiresAt) {
+        return issueAccessToken(user.getId(), sessionId, sessionExpiresAt);
+    }
+
+    /** Phát hành access token từ account id khi refresh không cần tải lại entity người dùng. */
+    public TokenIssueResult issueAccessToken(UUID accountId, UUID sessionId, Instant sessionExpiresAt) {
         Instant issuedAt = clock.instant();
         Instant expiresAt = issuedAt.plus(jwtProperties.getAccessTokenTtl());
         if (!sessionExpiresAt.isAfter(issuedAt)) {
@@ -36,7 +41,7 @@ public class JwtTokenService {
         UUID tokenId = UUID.randomUUID();
         JwtClaimsSet claims = JwtClaimsSet.builder()
                 .issuer(jwtProperties.getIssuer())
-                .subject(user.getId().toString())
+                .subject(accountId.toString())
                 .audience(List.of(jwtProperties.getAudience()))
                 .issuedAt(issuedAt)
                 .expiresAt(expiresAt)

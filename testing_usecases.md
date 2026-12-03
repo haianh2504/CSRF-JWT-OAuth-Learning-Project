@@ -8,12 +8,12 @@ This plan derives from `PRD.md`, `README.md`, `use_case.md`, and `api_contract.m
 - Access JWTs use only HS256 (HMAC-SHA-256) and a 32-byte secret provisioned once with a cryptographically secure random generator; the same configured key is used across logins and restarts, with no signing-key rotation in this project. Only refresh tokens rotate. The key is never hardcoded, sent to the frontend, placed in a JWT, or stored in Redis.
 - Each access JWT requires `iss`, `sub`, `aud`, `exp`, `iat`, `jti` (fresh UUID v4 per access token), `sid` (UUID v4 created once per successful login and unchanged across refresh), and `token-type: access`; never reuse `jti` or `sid`. The issuer must never emit a `role` claim, and the validator rejects any access JWT containing `role`, even when signed with the correct test/server key.
 - Protected business endpoints require `Authorization: Bearer <access-JWT>`.
-- Refresh uses a high-entropy opaque unpadded-Base64URL token with up to 7 days idle lifetime in an `HttpOnly; SameSite=Lax` cookie; `Secure` is off only for local HTTP and on for HTTPS. The refresh-token family expires 15 days after login, and refresh cannot extend it. Redis maps SHA-256 refresh-token hashes to `sid`, stores absolute session expiry and latest access-token `exp`, account-lock state and active-session indexes, plus a session denylist keyed by `sid` through latest `exp`; SHA-256 is one-way hashing, not encryption. Retain consumed-token hashes until their original expiry (maximum 7 days), bounded by family expiry. Never store complete JWTs or signing keys in Redis.
-- Refresh rotation is atomic and single-use; replay of a consumed token before its original expiry revokes the family/session. After original expiry, replay is rejected as 401 but does not revoke an otherwise-live family. Refresh and logout require a session-bound CSRF token generated with `SecureRandom`; Redis stores its SHA-256 hash by `sid`, the frontend copies `XSRF-TOKEN` into `X-CSRF-TOKEN`, and the backend checks cookie/header equality and the session hash. The CSRF token is not signed. Logout additionally requires an access JWT. Business APIs require Bearer JWT; after signature, claims, expiry, and maximum session-age validation, they check session/denylist state in local Redis. They do not require CSRF tokens.
+- Refresh uses a high-entropy opaque unpadded-Base64URL token with up to 7 days idle lifetime in an `HttpOnly; SameSite=Lax; Secure=false` cookie for local HTTP. The refresh-token family expires 15 days after login, and refresh cannot extend it. Redis maps SHA-256 hashes of refresh tokens to `sid`, stores absolute session expiry and latest access-token `exp`, plus a session denylist keyed by `sid` through latest `exp`; SHA-256 is one-way hashing, not encryption. Retain consumed refresh-token hashes until their original expiry (maximum 7 days), bounded by family expiry. Never store complete JWTs, signing keys, or raw refresh tokens in Redis.
+- Refresh rotation is atomic and single-use; replay of a consumed token before its original expiry revokes the family/session. After original expiry, replay is rejected as 401 but does not revoke an otherwise-live family. Refresh and logout use double-submit cookie CSRF: generate one value per login session with `SecureRandom`, copy the JavaScript-readable `XSRF-TOKEN` cookie into `X-CSRF-TOKEN`, and check exact cookie/header equality. Do not require Origin/Referer validation, a signature, or a Redis CSRF-hash record. Logout additionally requires an access JWT. Business APIs require Bearer JWT; after signature, claims, expiry, and maximum session-age validation, they check session/denylist state in local Redis. They do not require CSRF tokens.
 - Sign-up, sign-in, OAuth exchange, and refresh do not require a current access JWT.
 - Sign-up, sign-in, and OAuth handoff exchange are pre-authentication endpoints and cannot require the app JWT they create.
 - OAuth provider authorization code is exchanged backend-to-provider. OAuth uses a popup; the popup sends only a short-lived, one-time app handoff code to its opener, which exchanges it for the app JWT. The popup never receives the app JWT.
-- No relational database and one backend instance only: a singleton backend in-memory user store holds accounts across requests within the Spring Boot process, then resets on restart. Redis is local to this backend and is not shared across backend instances. It holds refresh-token hashes mapped to `sid`, 15-day absolute session state, account lock state, active-session indexes, `sid` denylist entries through each session's latest access-token expiry, CSRF token hashes, 5-minute OAuth state hashes, and 60-second handoff-code hashes; successful state/handoff consumption atomically deletes the corresponding Redis record. It does not hold complete JWTs, signing keys, or raw OAuth state/handoff values. Catalog is fixed mock data; product mutations are acknowledged but not persisted on backend.
+- Local PostgreSQL stores account records through Spring Data JPA; records survive backend restarts while the local database is retained. Integration tests use disposable Testcontainers PostgreSQL/Redis instances, separate from local development data. One backend instance and one local Redis instance are used; Redis is not shared across backend instances. Redis holds refresh-token hashes mapped to `sid`, 15-day absolute session state, `sid` denylist entries through each session's latest access-token expiry, rate-limit counters, 5-minute OAuth state hashes, and 60-second handoff-code hashes; successful state/handoff consumption atomically deletes the corresponding Redis record. It does not hold complete JWTs, signing keys, or raw OAuth state/handoff values. Catalog is fixed mock data; product mutations are acknowledged but not persisted on backend.
 - Frontend stores accepted product additions and hidden IDs in `localStorage`; account data is backend-only, access JWT stays in memory, and 7-day refresh token is held only in the HttpOnly cookie; the `XSRF-TOKEN` cookie is intentionally readable by frontend JavaScript.
 - JSON APIs use `{ "code", "message", "data" }`; OAuth redirects/callbacks are the documented exception.
 - No pagination metadata for the fixed catalog.
@@ -29,7 +29,7 @@ This plan derives from `PRD.md`, `README.md`, `use_case.md`, and `api_contract.m
 - Multiple sessions for the same account, with distinct `sid` values and separate CSRF/refresh state.
 - Malformed/legacy localStorage values, quota/security exceptions, and malformed API envelopes.
 
-Use non-production credentials and tokens only. Do not print credentials or tokens in CI logs.
+Use local test credentials and tokens only. Do not print credentials or tokens in CI logs.
 
 ## 3. API envelope and transport tests
 
@@ -117,7 +117,7 @@ Test immediately before/at/after `exp`, plus small configured clock skew. Expire
 
 ### TC-JWT-011 — Client token storage
 
-Access JWT exists only in JavaScript memory and transient Authorization headers; refresh token is set only in an HttpOnly SameSite=Lax cookie with `Secure=false` only for local HTTP and `Secure=true` for HTTPS, with expiry `min(now + 7 days, session absolute expiry)`; it is absent from JSON, localStorage, sessionStorage, IndexedDB, URLs, and logs.
+Access JWT exists only in JavaScript memory and transient Authorization headers; refresh token is set only in an HttpOnly SameSite=Lax cookie with `Secure=false` for local HTTP, with expiry `min(now + 7 days, session absolute expiry)`; it is absent from JSON, localStorage, sessionStorage, IndexedDB, URLs, and logs.
 
 ### TC-JWT-012 — Reload and refresh lifecycle
 
@@ -125,7 +125,7 @@ Reload clears in-memory access JWT. A valid refresh cookie obtains a new access 
 
 ### TC-JWT-013 — Logout lifecycle
 
-Logout sends the access JWT, refresh cookie, and CSRF proof. If the access JWT has expired, the client silently refreshes first and then submits logout with a new access JWT and the same `sid`; no separate UI step is shown. Backend revokes the complete refresh-token family/session and deny-lists its `sid` until the latest access JWT in that session expires. Every JWT sharing the `sid` is rejected after normal signature/claim/time validation, and refresh using that `sid` is also rejected. Verify refresh and CSRF cookies are cleared only after successful logout.
+Logout sends the access JWT, refresh cookie, and matching `XSRF-TOKEN` cookie/`X-CSRF-TOKEN` header. If the access JWT has expired, the client silently refreshes first and then submits logout with a new access JWT and the same `sid`; no separate UI step is shown. Backend revokes the complete refresh-token family/session and deny-lists its `sid` until the latest access JWT in that session expires. Every JWT sharing the `sid` is rejected after normal signature/claim/time validation, and refresh using that `sid` is also rejected. Verify refresh and CSRF cookies are cleared only after successful logout.
 
 ### TC-JWT-014 — Denylist lookup order and Redis outage
 
@@ -133,7 +133,7 @@ For malformed, bad-signature, wrong-issuer/audience, missing-claim, future-`iat`
 
 ### TC-JWT-015 — Session identifier scope
 
-Two successful sign-ins for the same account create different `sid` values and separate refresh/CSRF state. Refresh within either session preserves that session's `sid` and produces a fresh `jti`; logging out one session does not invalidate the other session.
+Two successful sign-ins for the same account create different `sid` values and separate refresh sessions and per-session CSRF cookie values. Refresh within either session preserves that session's `sid` and produces a fresh `jti`; logging out one session does not invalidate the other session.
 
 ## 5. UC-01 — Sign up
 
@@ -147,13 +147,13 @@ Valid email/password returns 201 `CREATED` and safe user summary. No JWT or pass
 
 Exact duplicate returns 409 `EMAIL_ALREADY_REGISTERED`; no duplicate account is created.
 
-### TC-SIGNUP-003 — Canonical email edge cases
+### TC-SIGNUP-003 — International email syntax and normalization
 
-Case variations, leading/trailing whitespace, Unicode, long email, missing `@`, multiple `@`, empty/null values. Confirm validation and normalization policy consistently avoids duplicate identities.
+Call the backend directly with missing `@`, multiple `@`, empty/null values, malformed types, malformed ASCII domains, invalid IDN labels, unsupported non-ASCII local-parts, internal whitespace, and overlong octet boundaries; signup and signin each return HTTP 400 `VALIDATION_ERROR` even if frontend checks are bypassed. Accept an ASCII local-part with a valid IDN domain (for example `user@例子.中国`) and its equivalent A-label domain. Trim surrounding whitespace, lowercase the ASCII local-part using locale-independent rules, convert the IDN to a lowercase A-label, then use the canonical value for uniqueness, account lookup, and email-based rate limiting. Verify that registering the Unicode-domain form makes the equivalent A-label form a duplicate; local-part case variants and surrounding-whitespace variants also identify the same account; and sign-in can use any equivalent spelling. Enforce local-part <=64 octets, domain <=255 octets after IDNA conversion, and full addr-spec <=254 octets. Do not require DNS/MX lookup. Frontend checks are only convenience and do not replace backend validation. Syntax acceptance does not prove mailbox ownership or deliverability.
 
-### TC-SIGNUP-004 — Password validation
+### TC-SIGNUP-004 — Password validation boundaries
 
-Missing, empty, whitespace-only, too short, too long, Unicode, newline, and special characters. Until password bounds are specified, assert generic validation and no account side effect only; once bounds are chosen, assert the exact limits. Never echo input.
+Missing, null, empty, wrong-type, and control/non-printing-character passwords return HTTP 400. Accept passwords with 8–64 Unicode code points, at least one uppercase letter, one lowercase letter, one decimal digit, and one Unicode punctuation or symbol character, provided UTF-8 encoding is at most 72 bytes. Printable ASCII and Unicode characters, including spaces, are accepted; whitespace does not satisfy the special-character rule. Verify passwords are not trimmed or normalized: leading/trailing spaces remain part of the credential and a whitespace-modified password does not authenticate. Reject below 8, above 64 code points, any missing category, and any value over 72 UTF-8 bytes. Cover exact 8/64 boundaries and multibyte inputs near the byte limit. Include representative punctuation, symbols (including Unicode symbols), spaces, and a password consisting only of otherwise-valid letters/digits/spaces that lacks punctuation/symbol. A mismatched confirmation password blocks frontend submission; verify `confirmPassword` is not sent in the signup request. Never echo password input. Store only the BCrypt hash.
 
 ### TC-SIGNUP-005 — Untrusted extra properties
 
@@ -161,15 +161,15 @@ Submit `role`, `admin`, `userId`, `provider`, `passwordHash`, or status fields. 
 
 ### TC-SIGNUP-006 — Concurrent duplicate registration
 
-Submit simultaneous same-email registrations. At most one succeeds; others receive conflict; no corrupted in-memory account state.
+Submit simultaneous same-email registrations. At most one succeeds; others receive conflict; no duplicate account row or corrupted account state in PostgreSQL.
 
-### TC-SIGNUP-007 — In-memory reset
+### TC-SIGNUP-007 — Account persistence after restart
 
-Create account, verify sign-in, restart backend, then verify account no longer exists as documented.
+Create an account and verify sign-in. Restart the backend while retaining the local PostgreSQL database, then verify the account can still sign in.
 
-### TC-SIGNUP-008 — Process-local account scope
+### TC-SIGNUP-008 — Account persistence across backend instances
 
-Create an account through one backend instance. A subsequent request to that same instance can sign in; a separate independent instance has no copy of the account. Do not describe the in-memory store as shared or durable.
+Create an account through one backend instance, then sign in through another instance connected to the same local PostgreSQL database. The account is available through both instances because PostgreSQL is the shared account store.
 
 ### TC-SIGNUP-009 — No auth credential required
 
@@ -197,15 +197,15 @@ Valid login succeeds without Authorization header. Sign-in cannot require the JW
 
 ### TC-SIGNIN-005 — Refresh cookie issued
 
-Inspect response headers: refresh token is set only as HttpOnly SameSite=Lax cookie with expiry `min(now + 7 days, session absolute expiry)`; `Secure` is disabled only for local HTTP and enabled for HTTPS. It is not returned in JSON. Access JWT is not placed in a cookie.
+Inspect response headers: refresh token is set only as HttpOnly SameSite=Lax cookie with `Secure=false` for local HTTP and expiry `min(now + 7 days, session absolute expiry)`. It is not returned in JSON. Access JWT is not placed in a cookie.
 
 ### TC-SIGNIN-006 — JWS claims
 
 Validate HS256 signature and `iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `sid`, and `token-type: access`. Assert `sid` is created on login, stays unchanged during refresh, and no `role` claim, provider token, or secret appears in payload.
 
-### TC-SIGNIN-007 — In-memory account reset
+### TC-SIGNIN-007 — Account remains after backend restart
 
-After backend restart, prior in-memory account fails with generic credentials error.
+After backend restart with the same local PostgreSQL database retained, the prior account can still sign in with valid credentials.
 
 ### TC-SIGNIN-008 — Independent login sessions
 
@@ -221,11 +221,11 @@ Provider button opens a popup directly from the user gesture; disable duplicate 
 
 If Redis is unavailable while creating state, return HTTP 503; do not redirect to the provider or set a browser-binding cookie.
 
-OAuth status matrix: provider start `302`; valid provider callback or safe provider/account error redirect `302`; invalid/missing/replayed state or missing code without a provider error `400` generic no-store page; Redis unavailable at start/callback/exchange `503`; provider rejection `502`; provider timeout `504`; server misconfiguration or unexpected internal failure `500`; successful handoff exchange `200`; missing/malformed exchange request `400`; unknown/expired/replayed/mismatched handoff `401`. OAuth redirects/callback pages are not JSON-envelope responses.
+OAuth status matrix: provider start `302`; rate-limited browser start `429` generic no-store page; valid provider callback or safe provider/account error redirect `302`; invalid/missing/replayed state or missing code without a provider error `400` generic no-store page; Redis unavailable at start/callback/exchange `503`; provider rejection `502`; provider timeout `504`; server misconfiguration or unexpected internal failure `500`; successful handoff exchange `200`; missing/malformed exchange request `400`; unknown/expired/replayed/mismatched handoff `401`; rate-limited JSON handoff exchange `429 RATE_LIMITED`. OAuth redirects/callback pages are not JSON-envelope responses.
 
 ### TC-OAUTH-002 — OAuth state generated/validated
 
-State is 32 random bytes from `SecureRandom`, Base64URL without padding, stored by SHA-256 hash with provider, exact callback, expiry, browser-binding hash, and PKCE verifier in local Redis for 5 minutes. The separate browser-binding value is 32 random bytes in an HttpOnly SameSite=Lax cookie (`Secure` only over HTTPS); never encode user or browser data into state. A valid provider callback returns HTTP 302 to the fixed frontend popup callback after state is atomically consumed and its Redis record deleted. Missing, malformed, mismatched, expired, replayed, cross-browser, or cross-provider state returns HTTP 400 with a generic no-store page and no account/session/credential side effects. Redis outage during lookup/consume returns HTTP 503. Redis is local to the single backend instance, not shared across instances.
+State is 32 random bytes from `SecureRandom`, Base64URL without padding, stored by SHA-256 hash with provider, exact callback, expiry, browser-binding hash, and PKCE verifier in local Redis for 5 minutes. The separate browser-binding value is 32 random bytes in an HttpOnly SameSite=Lax cookie with `Secure=false` for local HTTP; never encode user or browser data into state. A valid provider callback returns HTTP 302 to the fixed frontend popup callback after state is atomically consumed and its Redis record deleted. Missing, malformed, mismatched, expired, replayed, cross-browser, or cross-provider state returns HTTP 400 with a generic no-store page and no account/session/credential side effects. Redis outage during lookup/consume returns HTTP 503. Redis is local to the single backend instance, not shared across instances.
 
 ### TC-OAUTH-003 — Success and account mapping
 
@@ -249,7 +249,7 @@ Missing client configuration fails before redirect with HTTP 500 `INTERNAL_ERROR
 
 ### TC-OAUTH-008 — Missing/unverified email
 
-No email or unverified email returns 302 to the fixed frontend callback with a safe `oauthError=profile_not_eligible`. A verified provider email matching an existing local account returns 302 with `oauthError=account_link_required`; do not auto-link. A changed email still resolves an already-linked `(provider, stable subject)` to the same account. Assert no duplicate or merged account and no session/cookies on these rejected cases.
+No email or unverified email returns 302 to the fixed frontend callback with a safe `oauthError=profile_not_eligible`. Canonicalize verified provider email with the local-account email rules before collision checks; test case and IDN variants that canonicalize to an existing local email and expect 302 with `oauthError=account_link_required`, with no auto-link. A changed email still resolves an already-linked `(provider, stable subject)` to the same account. Assert no duplicate or merged account and no session/cookies on these rejected cases.
 
 ### TC-OAUTH-009 — OAuth provider mix-up
 
@@ -277,7 +277,7 @@ Endpoint: `POST /api/v1/auth/oauth/exchange`; no JWT yet.
 
 ### TC-HANDOFF-001 — Valid code exchange
 
-Valid handoff code returns HTTP 200 JSON envelope with app JWS and safe user summary, creates a new `sid` with 15-day absolute expiry, stores session/CSRF state, and sets refresh and CSRF cookies. In the same atomic Redis operation, successfully consume and delete the handoff record. The code is absent from response JSON except as the submitted request value.
+Valid handoff code returns HTTP 200 JSON envelope with app JWS and safe user summary, creates a new `sid` with 15-day absolute expiry, stores session state and sets refresh and CSRF cookies (the CSRF value is not stored in Redis). In the same atomic Redis operation, successfully consume and delete the handoff record. The code is absent from response JSON except as the submitted request value.
 
 ### TC-HANDOFF-002 — Expired/replayed/malformed code
 
@@ -389,11 +389,15 @@ Malformed hidden-ID JSON, non-string entries, or browser storage exceptions do n
 
 ### TC-HIDE-007 — Unknown but well-formed ID
 
-Separate a syntactically malformed ID from a well-formed ID absent from the fixed catalog. Assert the documented malformed-ID response. The expected response for an unknown valid ID is still a contract decision; do not assume 404 or success until specified, and do not claim a server record was deleted.
+Separate a syntactically malformed ID from a well-formed ID absent from the fixed catalog. Assert malformed input returns 400 and a valid but unknown ID returns 404 `NOT_FOUND` with the documented error envelope. Verify no local hidden state changes on 404 and do not claim a server record was deleted.
+
+### TC-PRODUCT-INPUT-001 — Product ID and price boundary cases (pending policy)
+
+Cover missing/malformed IDs, minimum/maximum ID length and allowed characters, and price boundaries. The existing contract already requires finite, non-negative prices: assert a negative or non-finite price returns HTTP 400 and zero is accepted. Exact ID grammar/length, decimal precision/scale, and upper price range remain open; record those boundary cases as pending contract decisions rather than inventing expected values. Assert the already-documented currency format (3 uppercase letters) and that `imageUrl` is a safe absolute URL or `null`.
 
 ## 12. UC-10 — Refresh-token rotation
 
-Endpoint: `POST /api/v1/auth/refresh`; no access JWT required. Refresh cookie and CSRF/origin proof required.
+Endpoint: `POST /api/v1/auth/refresh`; no access JWT required. Refresh cookie and double-submit CSRF cookie/header equality required; no Origin/Referer proof.
 
 ### TC-REFRESH-001 — Valid refresh rotates once
 
@@ -417,7 +421,7 @@ If Redis is unavailable, refresh returns HTTP 503 `SERVICE_UNAVAILABLE`; missing
 
 ### TC-REFRESH-006 — Double Submit Cookie scope and validation
 
-Refresh and logout require the server-issued `XSRF-TOKEN` cookie plus matching `X-CSRF-TOKEN` header; reject missing, mismatched, unknown-hash, or wrong-session tokens with HTTP 403 `CSRF_INVALID` before token mutation. The token is a `SecureRandom` value stored by SHA-256 hash in Redis and is not signed. Business endpoints with Bearer JWT do not require CSRF token. With the current Next.js rewrite proxy, browser calls are same-origin and CORS is not needed; if direct browser-to-backend calls are enabled, test exact-origin credentialed CORS and reject wildcard origin.
+Refresh and logout require the `XSRF-TOKEN` cookie plus matching `X-CSRF-TOKEN` header; reject missing or mismatched values with HTTP 403 `CSRF_INVALID` before token mutation. The value is generated with `SecureRandom`; no Origin/Referer validation, signature, or Redis hash lookup is required. Business endpoints with Bearer JWT do not require CSRF token. With the configured local Next.js rewrites, browser calls are same-origin.
 
 ### TC-REFRESH-007 — Token secrecy and hashing
 
@@ -425,7 +429,7 @@ Redis maps SHA-256 refresh-token hashes to session `sid` and stores session meta
 
 ### TC-REFRESH-008 — CSRF rejection has no token side effects
 
-Missing, mismatched, or wrong-session CSRF proof returns HTTP 403 `CSRF_INVALID` before rotation. The current refresh token remains usable with valid CSRF proof; no replacement is issued, no token is marked consumed, and no family is revoked solely because CSRF validation failed.
+Missing or mismatched double-submit values return HTTP 403 `CSRF_INVALID` before rotation. The current refresh token remains usable with matching CSRF cookie/header values; no replacement is issued, no token is marked consumed, and no family is revoked solely because CSRF validation failed.
 
 ### TC-REFRESH-009 — Expired access recovery retries once
 
@@ -441,15 +445,15 @@ For each rotated token, retain only its SHA-256 consumed marker until its origin
 
 ## 13. UC-09 — Logout
 
-Endpoint: `DELETE /api/v1/auth/sessions`; access JWT, refresh cookie, and CSRF/origin proof are all required.
+Endpoint: `DELETE /api/v1/auth/sessions`; access JWT, refresh cookie, and matching `XSRF-TOKEN` cookie/`X-CSRF-TOKEN` header are required.
 
 ### TC-LOGOUT-001 — Valid logout
 
-With a valid access JWT whose `sid` and `sub` match the refresh session, refresh cookie, and CSRF proof, returns 200; backend atomically revokes the entire refresh-token family/session, deny-lists its `sid` through the session's latest access-token `exp`, and clears refresh and CSRF cookies. Frontend clears its in-memory access JWT and navigates to sign-in. Product localStorage remains.
+With a valid access JWT whose `sid` and `sub` match the refresh session and refresh cookie, plus equal CSRF cookie/header values, returns 200; backend atomically revokes the entire refresh-token family/session, deny-lists its `sid` through the session's latest access-token `exp`, and clears refresh and CSRF cookies. Frontend clears its in-memory access JWT and navigates to sign-in. Product localStorage remains.
 
 ### TC-LOGOUT-002 — Missing/invalid refresh credential
 
-Returns 401 for missing/invalid access JWT or refresh cookie, and 403 `CSRF_INVALID` for missing/invalid CSRF proof. Redis failures return 503 `SERVICE_UNAVAILABLE`; frontend must not report successful logout. Use 400 for malformed request input, not invalid authentication or CSRF proof.
+Returns 401 for missing/invalid access JWT or refresh cookie, and 403 `CSRF_INVALID` for missing/mismatched double-submit CSRF values. Redis failures return 503 `SERVICE_UNAVAILABLE`; frontend must not report successful logout. Use 400 for malformed request input, not invalid authentication or mismatched double-submit CSRF values.
 
 ### TC-LOGOUT-003 — Repeated logout
 
@@ -469,11 +473,11 @@ When Redis cannot atomically revoke the refresh session and write the `sid` deny
 
 ### TC-LOGOUT-007 — Session/account mismatch
 
-Present a valid access JWT with a refresh cookie/CSRF value from a different session, then a token with a different `sub`. Reject without revoking either unrelated session, writing a denylist entry for the wrong `sid`, or clearing cookies as if logout succeeded.
+Present a valid access JWT from session A with the refresh cookie from session B, then a JWT whose `sub` differs from the refresh session. Reject because JWT `sid`/`sub` do not match the refresh session; do not revoke either session, deny-list the wrong `sid`, or clear cookies as if logout succeeded. Separately, missing or unequal CSRF cookie/header values return 403. The double-submit CSRF value is not independently bound to a session.
 
 ### TC-LOGOUT-008 — Logout is scoped to one session
 
-With two active `sid` values for one account, logging out one session denies every access JWT and refresh family under that `sid`, while the other session remains usable. This distinguishes per-session logout from account-wide admin lock.
+With two active `sid` values for one account, logging out one session denies every access JWT and refresh family under that `sid`, while the other session remains usable.
 
 ### TC-LOGOUT-009 — Logout versus concurrent refresh
 
@@ -483,14 +487,6 @@ Race logout and refresh for the same session. Redis serialization must produce a
 
 If the access token is already expired, the client silently refreshes before sending logout. If refresh fails, do not send logout with the expired token, do not clear cookies or local auth state as if logout succeeded, and keep a retryable UI error. If refresh succeeds, logout uses the new access token with the same `sid`.
 
-### TC-ADMIN-LOCK-001 — Lock account revokes all sessions
-
-When an authorized admin lock event occurs, Redis marks the account locked, revokes every refresh-token family, and deny-lists every active session `sid` through that session's latest access-token `exp`. All access JWTs for every affected `sid` return 401 after signature/claims/time validation. New sign-in and refresh attempts fail until the account is unlocked. Admin endpoint and admin authorization details remain TBD.
-
-### TC-ADMIN-LOCK-002 — Lock with no sessions and lock/refresh race
-
-Locking an account with no active sessions still blocks subsequent sign-in and refresh. Race account lock with sign-in/refresh; after the lock operation takes effect, no new access JWT or refresh token may be issued. The active-session index and lock state remain consistent.
-
 ## 14. Client token lifecycle and transport edge cases
 
 ### TC-CLIENT-001 — Access JWT memory-only
@@ -499,7 +495,7 @@ Access JWT is absent from cookies, localStorage, sessionStorage, IndexedDB, URL,
 
 ### TC-CLIENT-002 — Refresh cookie transport
 
-Refresh token is inaccessible to JavaScript, scoped to auth routes, sent only through the same-origin Next.js proxy, and absent from browser storage/URLs/logs. The refresh cookie is `HttpOnly; SameSite=Lax`, with `Secure` disabled only for local HTTP and enabled for HTTPS; expiry is capped by both 7 idle days and session absolute expiry. The CSRF cookie is JavaScript-readable and session-bound.
+Refresh token is inaccessible to JavaScript, scoped to auth routes, sent only through the same-origin local Next.js rewrites, and absent from browser storage/URLs/logs. The refresh cookie is `HttpOnly; SameSite=Lax; Secure=false` for local HTTP; expiry is capped by both 7 idle days and session absolute expiry. The CSRF cookie is JavaScript-readable and is submitted through the double-submit cookie pattern.
 
 ### TC-CLIENT-003 — Reload and refresh
 
@@ -517,13 +513,13 @@ Never attach Authorization to image, analytics, provider, or arbitrary cross-ori
 
 Tokens remain tab-local; product localStorage is shared browser state and must not be described as user-owned server data.
 
-### TC-CLIENT-007 — CORS/preflight
+### TC-CLIENT-007 — Local Next.js rewrite proxy
 
-Through the documented Next.js rewrites, browser API calls remain same-origin and do not use CORS; verify proxy forwards request cookies and preserves `Set-Cookie`. If direct browser-to-backend calls are enabled, only exact configured origins are allowed with credentials; preflight allows only required methods/headers and `Authorization`, `Content-Type`, and `X-CSRF-TOKEN`. Reject wildcard origins and arbitrary origin reflection.
+Browser calls go to `http://localhost:3000` and the configured Next.js rewrites forward `/api/*` and OAuth routes to `http://localhost:8080`. Verify requests remain same-origin in the browser, incoming cookies reach the backend, and all `Set-Cookie` response headers reach the browser.
 
-### TC-CLIENT-008 — Request size/abuse
+### TC-CLIENT-008 — Rate limiting and request abuse
 
-Huge JWT/header/body and high-rate invalid requests are rejected with bounded resource use. Consider rate limiting signup, signin, OAuth start, exchange, and product writes.
+Verify the API contract sliding-window limits: signup 5/IP/10m; sign-in 30/IP/15m and, independently, 5 failed per normalized email/15m; OAuth start 10/IP/10m; handoff exchange 20/IP/10m; refresh 30/session/10m and 60/IP/10m; protected reads 120/session/min; product writes 30/session/min; logout 10/session/10m. Requests beyond a limit return HTTP 429 `RATE_LIMITED` with a positive `Retry-After`. Verify the two sign-in buckets are independent (not keyed by email+IP), successful sign-in clears the email failed-attempt bucket, responses do not reveal which bucket fired or whether an account exists, arbitrary forwarded headers cannot spoof IP limits, sliding-window boundaries do not permit fixed-window bursts, and required limiter Redis outage returns 503. Also test huge JWT/header/body rejection with bounded resource use.
 
 ### TC-CLIENT-009 — Filter-chain error mapping
 
@@ -561,8 +557,8 @@ On popup callback, remove the handoff code from visible URL/history before `post
 
 - Local signup/signin and OAuth exchange return a valid signed three-segment JWS access token with lifetime up to 10 minutes, validate its claims/signature, and set a refresh cookie with up to 7 days idle lifetime.
 - Refresh token is opaque Base64URL; Redis stores its SHA-256 hash and TTL-bound session state. Session family lifetime is capped at 15 days from login; refresh cannot extend it. Rotation is atomic; consumed hashes are retained until original token expiry (up to 7 days) and replay before that expiry revokes the family. Redis also stores session denylist entries by `sid` through latest access-token `exp`, never full JWTs.
-- Logout requires access JWT plus refresh cookie and CSRF; it revokes the entire refresh family and deny-lists the session `sid` through the latest access-token `exp`, rejecting all access JWTs in that session. Admin lock revokes every active session for the account the same way. Protected APIs fail closed if Redis cannot confirm denylist status.
-- Refresh and logout enforce session-bound CSRF with a `SecureRandom` token stored by hash in Redis and matched from `XSRF-TOKEN`/`X-CSRF-TOKEN`; the CSRF token is not signed. Logout also requires Bearer access JWT. Business Bearer endpoints do not require CSRF.
+- Logout requires access JWT plus refresh cookie and double-submit CSRF; it revokes the entire refresh family and deny-lists the session `sid` through the latest access-token `exp`, rejecting all access JWTs in that session. Protected APIs fail closed if Redis cannot confirm denylist status.
+- Refresh and logout compare the `SecureRandom` value in `XSRF-TOKEN` and `X-CSRF-TOKEN`; no Origin/Referer proof, signature, or Redis CSRF hash is required. Logout also requires Bearer access JWT. Business Bearer endpoints do not require CSRF.
 - Protected business API requests require bearer access JWT; sign-up/sign-in/OAuth exchange/refresh are documented pre-access-token exceptions.
 - `GET /api/v1/auth/sessions` returns only its documented safe auth context and is covered for missing/invalid/revoked credentials.
 - Denylist lookup happens only after valid JWT signature, claims, and time checks; valid tokens fail closed with 503 if Redis cannot confirm their session status.
@@ -574,8 +570,5 @@ On popup callback, remove the handoff code from visible URL/history before `post
 
 ## 16. Open decisions affecting tests
 
-1. Admin-lock API, admin authorization, account-unlock behavior, and lock-state persistence.
-2. Exact email canonicalization and password length/character bounds.
-3. Product ID/decimal constraints and response policy for well-formed but unknown product IDs.
-4. Rate limiting scope.
-5. Verify production Vercel proxy forwards cookies and `Set-Cookie`; confirm production callback allowlist, cookie `Domain`/`Path`, and whether a shared custom domain or same-origin proxy will be used. Local Next.js proxy is same-origin; CORS is needed only if browser calls backend directly.
+1. Product ID grammar/length and price precision/scale/range; add exact malformed and boundary assertions once selected.
+2. Backend implementation and local runtime configuration remain pending; add implementation-level tests when the Spring Boot backend and its Redis/OAuth configuration are created.

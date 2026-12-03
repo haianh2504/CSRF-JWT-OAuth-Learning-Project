@@ -22,12 +22,6 @@ import java.util.UUID;
 @Slf4j
 public class SessionDenylistService {
 
-    private static final String SESSION_KEY_PREFIX = "auth:session:";
-    private static final String DENYLIST_KEY_PREFIX = "deny:session:";
-    private static final String ACCOUNT_ID_FIELD = "accountId";
-    private static final String SESSION_EXPIRES_AT_FIELD = "sessionExpiresAt";
-    private static final String LATEST_ACCESS_EXPIRES_AT_FIELD = "latestAccessExpiresAt";
-    private static final String REVOKED_VALUE = "revoked";
     private static final int MAX_REVOKE_ATTEMPTS = 3;
     private static final Duration REVOKE_RETRY_BACKOFF = Duration.ofMillis(10);
 
@@ -38,15 +32,17 @@ public class SessionDenylistService {
     public void registerSession(SessionMetadata metadata) {
         try {
             redisTemplate.opsForHash().putAll(
-                    sessionKey(metadata.sessionId()),
+                    RedisAuthKeys.sessionKey(metadata.sessionId()),
                     Map.of(
-                            ACCOUNT_ID_FIELD, metadata.accountId().toString(),
-                            SESSION_EXPIRES_AT_FIELD, metadata.sessionExpiresAt().toEpochMilli() + "",
-                            LATEST_ACCESS_EXPIRES_AT_FIELD,
+                            RedisAuthKeys.ACCOUNT_ID_FIELD, metadata.accountId().toString(),
+                            RedisAuthKeys.SESSION_EXPIRES_AT_FIELD,
+                            metadata.sessionExpiresAt().toEpochMilli() + "",
+                            RedisAuthKeys.LATEST_ACCESS_EXPIRES_AT_FIELD,
                             metadata.latestAccessTokenExpiresAt().toEpochMilli() + ""
                     )
             );
-            redisTemplate.expire(sessionKey(metadata.sessionId()), ttlUntil(metadata.sessionExpiresAt()));
+            redisTemplate.expire(
+                    RedisAuthKeys.sessionKey(metadata.sessionId()), ttlUntil(metadata.sessionExpiresAt()));
         } catch (DataAccessException exception) {
             throw new SessionStateUnavailableException(exception);
         }
@@ -92,9 +88,9 @@ public class SessionDenylistService {
     /** Đọc metadata và commit denylist/delete trên cùng Redis connection. */
     private Boolean executeRevokeTransaction(UUID sessionId, Instant fallbackExpiresAt) {
         // Tính session key một lần để WATCH, đọc metadata và DELETE cùng trỏ tới một key.
-        String sessionKey = sessionKey(sessionId);
+        String sessionKey = RedisAuthKeys.sessionKey(sessionId);
         // Tính denylist key một lần để command SET dùng đúng key contract hiện tại.
-        String denylistKey = denylistKey(sessionId);
+        String denylistKey = RedisAuthKeys.denylistKey(sessionId);
         // SessionCallback bảo đảm các thao tác transaction dùng cùng một Redis connection.
         return redisTemplate.execute(new SessionCallback<>() {
             // Ép kiểu operations về StringRedisTemplate vì SessionCallback khai báo method generic.
@@ -110,14 +106,16 @@ public class SessionDenylistService {
                 Map<Object, Object> storedMetadata = stringOperations.opsForHash().entries(sessionKey);
                 // Chọn latest access expiry hiện tại hoặc fallback expiry nếu metadata không dùng được.
                 Instant latestExpiry = parseEpochMillis(
-                        storedMetadata == null ? null : storedMetadata.get(LATEST_ACCESS_EXPIRES_AT_FIELD),
+                        storedMetadata == null
+                                ? null
+                                : storedMetadata.get(RedisAuthKeys.LATEST_ACCESS_EXPIRES_AT_FIELD),
                         fallbackExpiresAt);
                 // Bắt đầu queue transaction; các command tiếp theo chưa được thực thi ngay.
                 stringOperations.multi();
                 // Queue denylist trước để trạng thái revoke vẫn fail-safe nếu bước sau có vấn đề.
                 stringOperations.opsForValue().set(
                         denylistKey,
-                        REVOKED_VALUE,
+                        RedisAuthKeys.REVOKED_VALUE,
                         ttlUntil(latestExpiry)
                 );
                 // Queue xóa session metadata sau khi denylist command đã được xếp trước đó.
@@ -146,20 +144,10 @@ public class SessionDenylistService {
     /** Kiểm tra denylist trước khi request được phép đi tới protected handler. */
     public boolean isRevoked(UUID sessionId) {
         try {
-            return Boolean.TRUE.equals(redisTemplate.hasKey(denylistKey(sessionId)));
+            return Boolean.TRUE.equals(redisTemplate.hasKey(RedisAuthKeys.denylistKey(sessionId)));
         } catch (DataAccessException exception) {
             throw new SessionStateUnavailableException(exception);
         }
-    }
-
-    /** Tạo Redis key ổn định cho metadata của một session. */
-    private String sessionKey(UUID sessionId) {
-        return SESSION_KEY_PREFIX + sessionId;
-    }
-
-    /** Tạo Redis key ổn định cho sid bị denylist. */
-    private String denylistKey(UUID sessionId) {
-        return DENYLIST_KEY_PREFIX + sessionId;
     }
 
     /** Parse epoch millis đã lưu và fallback về thời điểm hết hạn trong JWT. */

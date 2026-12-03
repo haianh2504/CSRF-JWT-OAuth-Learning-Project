@@ -2,10 +2,14 @@ package org.example.backend.auth.service;
 
 import lombok.RequiredArgsConstructor;
 import org.example.backend.auth.dto.AuthenticatedUserResponse;
+import org.example.backend.auth.dto.RefreshResult;
 import org.example.backend.auth.dto.SignInRequest;
 import org.example.backend.auth.dto.SignInResponse;
+import org.example.backend.auth.dto.SignInResult;
 import org.example.backend.auth.exception.InvalidCredentialsException;
+import org.example.backend.auth.exception.InvalidRefreshTokenException;
 import org.example.backend.auth.security.JwtTokenService;
+import org.example.backend.auth.security.RefreshTokenService;
 import org.example.backend.auth.security.SessionMetadata;
 import org.example.backend.auth.security.SessionProperties;
 import org.example.backend.auth.security.SessionDenylistService;
@@ -29,12 +33,13 @@ public class UserAuthServiceImpl implements UserAuthService {
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenService jwtTokenService;
     private final SessionDenylistService sessionDenylistService;
+    private final RefreshTokenService refreshTokenService;
     private final SessionProperties sessionProperties;
     private final Clock clock;
 
     /** Chuẩn hóa email, kiểm tra password và tạo session JWT mới. */
     @Override
-    public SignInResponse signIn(SignInRequest request) {
+    public SignInResult signIn(SignInRequest request) {
         String normalizedEmail = UserRegistrationRules.normalizeEmail(request.email())
                 .orElseThrow(InvalidCredentialsException::new);
         UserEntity user = userRepository.findByEmailNormalized(normalizedEmail)
@@ -47,29 +52,55 @@ public class UserAuthServiceImpl implements UserAuthService {
         Instant sessionExpiresAt = clock.instant().plus(sessionProperties.getAbsoluteTtl());
         JwtTokenService.TokenIssueResult token =
                 jwtTokenService.issueAccessToken(user, sessionId, sessionExpiresAt);
-        sessionDenylistService.registerSession(new SessionMetadata(
+        RefreshTokenService.InitialRefreshTokenIssue refreshToken =
+                refreshTokenService.initializeSession(new SessionMetadata(
                 token.sessionId(), user.getId(), sessionExpiresAt, token.expiresAt()));
-        return new SignInResponse(
-                token.value(),
-                "Bearer",
-                token.expiresAt(),
-                new AuthenticatedUserResponse(user.getId(), user.getEmailNormalized(), "PASSWORD", null)
+        return new SignInResult(
+                new SignInResponse(
+                        token.value(),
+                        "Bearer",
+                        token.expiresAt(),
+                        new AuthenticatedUserResponse(user.getId(), user.getEmailNormalized(), "PASSWORD", null)
+                ),
+                refreshToken.rawToken(),
+                refreshToken.maxAge()
         );
     }
 
-    /** Thu hồi session theo claim sid và thời điểm hết hạn của access JWT. */
+    /** Điều phối rotation Redis và dựng safe response mà không trả raw refresh token trong JSON. */
     @Override
-    public void signOut(Jwt accessToken) {
-        UUID sessionId = parseSessionId(accessToken.getClaimAsString("sid"));
+    public RefreshResult refresh(String rawRefreshToken) {
+        RefreshTokenService.RotationResult rotation = refreshTokenService.rotate(rawRefreshToken);
+        UserEntity user = userRepository.findById(rotation.accountId())
+                .orElseThrow(InvalidRefreshTokenException::new);
+        JwtTokenService.TokenIssueResult accessToken = rotation.accessToken();
+        return new RefreshResult(
+                new SignInResponse(
+                        accessToken.value(),
+                        "Bearer",
+                        accessToken.expiresAt(),
+                        new AuthenticatedUserResponse(user.getId(), user.getEmailNormalized(), "PASSWORD", null)
+                ),
+                rotation.rawRefreshToken(),
+                rotation.refreshTokenMaxAge()
+        );
+    }
+
+    /** Chỉ thu hồi khi access JWT và refresh cookie thuộc cùng session/account. */
+    @Override
+    public void signOut(Jwt accessToken, String rawRefreshToken) {
+        UUID sessionId = parseRequiredUuid(accessToken.getClaimAsString("sid"));
+        UUID accountId = parseRequiredUuid(accessToken.getSubject());
+        refreshTokenService.validateCurrentToken(rawRefreshToken, sessionId, accountId);
         sessionDenylistService.revokeSession(sessionId, accessToken.getExpiresAt());
     }
 
-    /** Chuyển sid từ JWT claim sang UUID để bảo vệ format khóa Redis. */
-    private UUID parseSessionId(String sessionId) {
+    /** Chuyển claim định danh sang UUID để bảo vệ coupling và format khóa Redis. */
+    private UUID parseRequiredUuid(String claimValue) {
         try {
-            return UUID.fromString(sessionId);
+            return UUID.fromString(claimValue);
         } catch (IllegalArgumentException | NullPointerException exception) {
-            throw new InvalidCredentialsException();
+            throw new InvalidRefreshTokenException();
         }
     }
 }

@@ -6,6 +6,8 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.example.backend.auth.dto.SignInRequest;
 import org.example.backend.auth.dto.SignInResponse;
+import org.example.backend.auth.dto.SignInResult;
+import org.example.backend.auth.dto.RefreshResult;
 import org.example.backend.auth.security.AuthCookieProperties;
 import org.example.backend.auth.service.UserAuthService;
 import org.example.backend.common.response.ApiResponse;
@@ -28,6 +30,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Duration;
+import java.util.Arrays;
 
 /** Điều phối các endpoint xác thực email/password và vòng đời session. */
 @RestController
@@ -58,19 +61,33 @@ public class UserAuthController {
             @Valid @RequestBody SignInRequest request,
             HttpServletRequest servletRequest,
             HttpServletResponse servletResponse) {
-        SignInResponse response = userAuthService.signIn(request);
+        SignInResult result = userAuthService.signIn(request);
         saveCsrfCookie(servletRequest, servletResponse);
+        setRefreshCookie(servletResponse, result.refreshToken(), result.refreshTokenMaxAge());
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
-                .body(ApiResponse.of("OK", "Signed in.", response));
+                .body(ApiResponse.of("OK", "Signed in.", result.response()));
     }
 
-    /** Thu hồi session theo sid trong JWT và xóa các cookie xác thực phía browser. */
+    /** Xoay refresh token từ HttpOnly cookie và chỉ ghi cookie mới sau khi Redis commit thành công. */
+    @PostMapping(value = "/refresh", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponse<SignInResponse>> refresh(
+            HttpServletRequest servletRequest,
+            HttpServletResponse servletResponse) {
+        RefreshResult result = userAuthService.refresh(readRefreshToken(servletRequest));
+        setRefreshCookie(servletResponse, result.refreshToken(), result.refreshTokenMaxAge());
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(ApiResponse.of("OK", "Access token refreshed.", result.response()));
+    }
+
+    /** Kiểm tra coupling JWT-refresh cookie rồi thu hồi session và xóa cookie browser. */
     @DeleteMapping(value = "/sessions", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ApiResponse<Void>> signOut(
             @AuthenticationPrincipal Jwt accessToken,
+            HttpServletRequest servletRequest,
             HttpServletResponse servletResponse) {
-        userAuthService.signOut(accessToken);
+        userAuthService.signOut(accessToken, readRefreshToken(servletRequest));
         clearCookie(servletResponse,
                 cookieProperties.getRefreshTokenName(),
                 cookieProperties.getRefreshTokenPath(),
@@ -104,5 +121,33 @@ public class UserAuthController {
         }
         ResponseCookie cookie = builder.build();
         response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
+    }
+
+    /** Ghi refresh token chỉ vào HttpOnly cookie sau khi Redis session transaction đã commit. */
+    private void setRefreshCookie(
+            HttpServletResponse response, String value, Duration maxAge) {
+        ResponseCookie.ResponseCookieBuilder builder = ResponseCookie.from(
+                        cookieProperties.getRefreshTokenName(), value)
+                .path(cookieProperties.getRefreshTokenPath())
+                .httpOnly(cookieProperties.isRefreshTokenHttpOnly())
+                .secure(cookieProperties.isSecure())
+                .sameSite(cookieProperties.getSameSite())
+                .maxAge(maxAge);
+        if (cookieProperties.getDomain() != null && !cookieProperties.getDomain().isBlank()) {
+            builder.domain(cookieProperties.getDomain());
+        }
+        response.addHeader(HttpHeaders.SET_COOKIE, builder.build().toString());
+    }
+
+    /** Đọc đúng refresh cookie đã cấu hình mà không đưa token vào request body hoặc log. */
+    private String readRefreshToken(HttpServletRequest request) {
+        if (request.getCookies() == null) {
+            return null;
+        }
+        return Arrays.stream(request.getCookies())
+                .filter(cookie -> cookieProperties.getRefreshTokenName().equals(cookie.getName()))
+                .map(jakarta.servlet.http.Cookie::getValue)
+                .findFirst()
+                .orElse(null);
     }
 }
